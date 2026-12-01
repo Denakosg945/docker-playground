@@ -21,6 +21,7 @@ ghcr.io/<owner>/<image>:<tag>
 1. [Create a Personal Access Token (PAT)](#1-create-a-personal-access-token-pat)
 2. [Log in](#2-log-in)
 3. [Build, tag and push](#3-build-tag-and-push)
+   - [Images for more than one CPU architecture (buildx)](#images-for-more-than-one-cpu-architecture-buildx)
 4. [Visibility and linking to the repository](#4-visibility-and-linking-to-the-repository)
 5. [Pull and run from the registry](#5-pull-and-run-from-the-registry)
 6. [Pushing from Jenkins](#6-pushing-from-jenkins)
@@ -90,11 +91,116 @@ Layers that already exist in the registry are not uploaded again (`Layer already
 
 > **Which tag?** `latest` is convenient but says nothing about *what* is inside and changes with every push. For anything you deploy, use a tag that never changes and points back to the code, e.g. the git commit: `docker build -t ghcr.io/$GHCR_USER/tickets-backend:$(git rev-parse --short HEAD) ...`. The Jenkins pipelines use `<short commit>-<build number>` (section 6).
 
-> **Apple silicon (M1/M2/...)**: your images are `linux/arm64` and will not run on a typical `amd64` server. Build for both platforms and push in one step:
-> ```bash
-> docker buildx build --platform linux/amd64,linux/arm64 \
->   -f backend/Dockerfile.multistage -t ghcr.io/$GHCR_USER/tickets-backend:1.0 --push backend
-> ```
+### Images for more than one CPU architecture (buildx)
+
+#### The problem
+
+An image contains **compiled binaries**: the JRE, nginx, `sh`, `busybox`, ... These are built for one CPU architecture, and `docker build` produces an image for the architecture of the machine it runs on:
+
+| You build on                              | Your image is   | Runs on                                          |
+|-------------------------------------------|-----------------|--------------------------------------------------|
+| a typical laptop/PC, Codespaces, Jenkins  | `linux/amd64`   | most servers and cloud VMs                       |
+| a Mac with Apple silicon (M1/M2/M3/...)   | `linux/arm64`   | ARM servers (AWS Graviton, Raspberry Pi 4/5, ...) |
+
+So an image built on a Mac and pushed to ghcr.io fails on an `amd64` server, and vice versa, with:
+
+```
+exec /usr/bin/java: exec format error
+```
+
+Check what you have:
+
+```bash
+docker image inspect ghcr.io/$GHCR_USER/tickets-backend:1.0 --format '{{.Os}}/{{.Architecture}}'
+# linux/amd64
+```
+
+#### The solution: one tag, several platforms
+
+A tag in a registry can point to a **manifest list** (also called an *image index*): a small table with one image per platform. `docker pull` (and Kubernetes) reads the table and downloads **only** the image that matches the machine. The official images you build on (`eclipse-temurin`, `node`, `nginx-unprivileged`, ...) all work this way, which is why the same `FROM` line works on a Mac and on a PC.
+
+```
+ghcr.io/<owner>/tickets-backend:1.0        ← manifest list
+ ├─ linux/amd64  → image for Intel/AMD
+ └─ linux/arm64  → image for ARM
+```
+
+**buildx** is the Docker CLI plugin that builds such images. Since Docker 23, `docker build` is already an alias for `docker buildx build`. What buildx adds is the `--platform` flag with **several** values:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -f backend/Dockerfile.multistage \
+  -t ghcr.io/$GHCR_USER/tickets-backend:1.0 \
+  --push backend
+```
+
+- `--platform linux/amd64,linux/arm64`: BuildKit builds the Dockerfile **once per platform**, in parallel.
+- `--push`: pushes all the images and the manifest list in one step. You do not run a separate `docker push`.
+
+Check the result in the registry:
+
+```bash
+docker buildx imagetools inspect ghcr.io/$GHCR_USER/tickets-backend:1.0
+# Name:      ghcr.io/<owner>/tickets-backend:1.0
+# MediaType: application/vnd.oci.image.index.v1+json
+# Manifests:
+#   Platform: linux/amd64
+#   Platform: linux/arm64
+```
+
+#### What you need: emulation (QEMU)
+
+The `RUN` lines of the Dockerfile (`mvn package`, `npm ci`, `addgroup`, ...) must **execute** binaries of the target architecture. To run `arm64` binaries on an `amd64` machine (or the other way round), the kernel needs the **QEMU** emulator. Without it, the build fails like this:
+
+```
+exec /bin/sh: exec format error
+ERROR: process "/bin/sh -c npm ci" did not complete successfully
+```
+
+| Where                         | QEMU                                                                                 |
+|-------------------------------|--------------------------------------------------------------------------------------|
+| Docker Desktop (Mac, Windows) | already included, nothing to do                                                      |
+| Linux, Codespaces, Jenkins    | install it once per machine (it lasts until the next reboot): `docker run --privileged --rm tonistiigi/binfmt --install all` |
+
+Then `docker buildx ls` lists the extra platforms (`linux/arm64`, `linux/arm/v7`, ...) next to the builder.
+
+#### Where the image goes: `--push` or `--load`
+
+A multi-platform image can always be **pushed**. Whether it can also stay in your local image list depends on Docker's image store:
+
+- **containerd image store** (default in Docker Desktop and in new installations of Docker Engine 29+; check with `docker info -f '{{.DriverStatus}}'`, it shows `io.containerd.snapshotter.v1`): a multi-platform build is kept locally too, and `docker image ls --tree` shows the platforms:
+  ```
+  IMAGE                        ID             DISK USAGE   CONTENT SIZE
+  tickets-frontend:multi       cda9d13e9202        119MB         52.2MB
+  ├─ linux/amd64               8524f445eb64       92.4MB         25.9MB
+  └─ linux/arm64               b9a99d6028f0       26.3MB         26.3MB
+  ```
+- **Older (classic) image store**: it can hold only one platform per tag. Either use `--push`, or create a separate builder once and use it for multi-platform builds:
+  ```bash
+  docker buildx create --name multi --driver docker-container --use
+  ```
+
+#### Make it fast: build natively, emulate only what is needed
+
+Emulation is **slow**. `mvn package` or `npm ci` under QEMU can take 5–10 times longer. But the *output* of the build stage does not depend on the CPU: a `.jar` is Java bytecode, and `dist/` is HTML/JS/CSS. So run the build stage on the machine's own platform and use the result in every target image. BuildKit provides the `BUILDPLATFORM` variable for this:
+
+```dockerfile
+# Stage 1 always runs natively (e.g. amd64), even when building for arm64
+FROM --platform=$BUILDPLATFORM maven:3.9-eclipse-temurin-25 AS build
+...
+# Stage 2 is per target platform: arm64 JRE in the arm64 image, amd64 in the amd64 image
+FROM eclipse-temurin:25-jre-alpine
+COPY --from=build /build/target/app.jar app.jar
+```
+
+Now Maven and npm run **once**, at full speed. For the backend, only the runtime stage's `RUN addgroup ...` still runs under QEMU. The frontend runtime stage has no `RUN`, so the frontend can be built for `arm64` **without QEMU at all**.
+
+> This works only when the build output does not depend on the CPU. If a build stage compiles native code (C/C++, Go without `GOARCH`, npm packages with native add-ons that end up in the final image), it has to run per target platform, or cross-compile using the `TARGETPLATFORM` / `TARGETARCH` variables.
+
+#### Do you need it?
+
+- **No**, when you build on the same architecture you deploy on. Jenkins on an `amd64` server deploying to `amd64` servers can keep the plain `docker build` of the Jenkinsfiles.
+- **Yes**, when you build on a Mac and deploy to a typical server, or when the image must run on both (e.g. teammates on Macs and PCs pulling the same tag).
 
 ## 4. Visibility and linking to the repository
 
@@ -270,7 +376,8 @@ The full Kubernetes setup is in the [kubernetes-playground](https://github.com/t
 | `denied: permission_denied: The token provided does not match expected scopes` | Token without `write:packages` |
 | `invalid reference format: repository name must be lowercase` | Owner or image name contains capitals: use lowercase |
 | `manifest unknown` on pull | The tag does not exist (check the spelling, or push it first) |
-| `exec format error` when the container starts | Image built for another CPU architecture (see the buildx note in section 3) |
+| `exec format error` when the container starts | Image built for another CPU architecture (see [buildx](#images-for-more-than-one-cpu-architecture-buildx)) |
+| `exec format error` **during** `docker buildx build --platform ...` | QEMU is not installed on the build machine (see [buildx](#images-for-more-than-one-cpu-architecture-buildx)) |
 | Jenkins: `Could not find credentials entry with ID 'docker-push-secret'` | The credential is missing or has another id (section 6.1), or run with `PUSH_IMAGE` unticked |
 | Jenkins: `permission denied while trying to connect to the Docker daemon socket` | The Jenkins user is not in the `docker` group on the agent (restart Jenkins after adding it) |
 | Kubernetes: `ErrImagePull` / `ImagePullBackOff` | Private image without `imagePullSecrets`, or a wrong token in the secret |
