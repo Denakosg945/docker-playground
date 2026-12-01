@@ -1,0 +1,147 @@
+// ---------------------------------------------------------------------------
+// Jenkinsfile — backend (Spring Boot / Maven)
+//
+//   Build -> Test -> Package -> Docker build -> Docker push (ghcr.io)
+//
+// Jenkins job setup (Pipeline or Multibranch Pipeline):
+//   Definition:  Pipeline script from SCM
+//   Script Path: backend/Jenkinsfile
+//
+// Requirements on the Jenkins agent: Docker + the "Docker Pipeline",
+// "Credentials Binding" and "JUnit" plugins. Maven and the JDK are NOT
+// installed on the agent: the build/test stages run inside the maven image.
+//
+// Pushing needs a Jenkins credential of kind "Secret text" with
+// id 'docker-push-secret' holding a GitHub token with write:packages.
+// See ../ContainerRegistry.md, section "Pushing from Jenkins".
+// ---------------------------------------------------------------------------
+pipeline {
+    agent any
+
+    parameters {
+        booleanParam(name: 'PUSH_IMAGE', defaultValue: true,
+                     description: 'Push the image to the container registry (needs the docker-push-secret credential)')
+    }
+
+    options {
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        // ---- change these for your own fork / GitHub account (lowercase!) ----
+        REGISTRY      = 'ghcr.io'
+        REGISTRY_USER = 'tsadimas'
+        IMAGE         = "${REGISTRY}/${REGISTRY_USER}/tickets-backend"
+        SOURCE_REPO   = 'https://github.com/tsadimasteaching/docker-playground'
+        // -----------------------------------------------------------------------
+
+        // Jenkins runs the container as its own (non-root) uid, so ~/.m2 is not
+        // writable. Keep the local Maven repository inside the workspace instead;
+        // it survives between builds, so dependencies are downloaded only once.
+        // (The image's entrypoint still prints "Can not write to /root/.m2/..."
+        // at start-up — harmless, it is only a warning.)
+        MAVEN_OPTS = "-Dmaven.repo.local=${WORKSPACE}/.m2/repository"
+    }
+
+    stages {
+        stage('Build & Test') {
+            agent {
+                docker {
+                    image 'maven:3.9-eclipse-temurin-25'
+                    reuseNode true   // same workspace as the rest of the pipeline
+                }
+            }
+            stages {
+                stage('Build') {
+                    steps {
+                        dir('backend') {
+                            sh 'mvn -B -ntp clean compile'
+                        }
+                    }
+                }
+
+                stage('Test') {
+                    steps {
+                        dir('backend') {
+                            // Unit + slice tests run against H2 (src/test/resources),
+                            // so no PostgreSQL is needed here.
+                            sh 'mvn -B -ntp test'
+                        }
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true,
+                                  testResults: 'backend/target/surefire-reports/*.xml'
+                        }
+                    }
+                }
+
+                stage('Package') {
+                    steps {
+                        dir('backend') {
+                            // Tests already ran in the previous stage.
+                            sh 'mvn -B -ntp package -DskipTests'
+                        }
+                    }
+                    post {
+                        success {
+                            archiveArtifacts artifacts: 'backend/target/app.jar', fingerprint: true
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Docker build') {
+            steps {
+                script {
+                    // Unique, traceable tag: <short commit>-<build number>, e.g. 3272ae3-17
+                    def commit = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.TAG = "${commit}-${env.BUILD_NUMBER}"
+                }
+                dir('backend') {
+                    // Single quotes: the shell (not Groovy) expands the variables.
+                    // The OCI labels link the package to the GitHub repository.
+                    sh '''
+                        docker build --pull -f Dockerfile.multistage \
+                            --label org.opencontainers.image.source=$SOURCE_REPO \
+                            --label org.opencontainers.image.revision=$(git rev-parse HEAD) \
+                            -t $IMAGE:$TAG \
+                            -t $IMAGE:latest .
+                    '''
+                }
+            }
+        }
+
+        stage('Docker push') {
+            when { expression { params.PUSH_IMAGE } }
+            steps {
+                // The token is visible only inside this block and is masked in the log.
+                withCredentials([string(credentialsId: 'docker-push-secret', variable: 'DOCKER_TOKEN')]) {
+                    sh '''
+                        # Private, throw-away Docker config: the login is not left behind
+                        # in ~/.docker/config.json of the Jenkins user.
+                        export DOCKER_CONFIG=$(mktemp -d)
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        echo "$DOCKER_TOKEN" | docker login $REGISTRY -u $REGISTRY_USER --password-stdin
+                        docker push $IMAGE:$TAG
+                        docker push $IMAGE:latest
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // Keep the agent's disk from filling up with one image per build.
+            sh 'if [ -n "$TAG" ]; then docker rmi "$IMAGE:$TAG" || true; fi'
+        }
+        success { echo "Backend image: ${env.IMAGE}:${env.TAG}" }
+        failure { echo "Backend build #${env.BUILD_NUMBER} FAILED" }
+    }
+}

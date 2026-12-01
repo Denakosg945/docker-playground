@@ -94,6 +94,12 @@ npm run test:watch   # re-run on file changes
 | [api.test.js](src/__tests__/api.test.js)                         | Basic auth header, JSON body, error handling (mocked `fetch`) |
 | [TicketBoard.test.js](src/__tests__/TicketBoard.test.js)         | USER sees the form and edit buttons; AGENT can assign; creating a ticket |
 
+## CI with Jenkins
+
+[Jenkinsfile](Jenkinsfile) is a declarative pipeline: **Install** (`npm ci`) → **Test** (Vitest with its built-in JUnit reporter, so the results show up in Jenkins) → **Build** (`npm run build`, archives `dist/`) → **Docker build** (`Dockerfile.multistage`, tagged `<short commit>-<build number>` and `latest`) → **Docker push** to `ghcr.io/<user>/tickets-frontend` (untick the `PUSH_IMAGE` parameter to skip it).
+
+Node runs inside the `node:24-alpine` container, so the Jenkins agent needs only **Docker** plus the *Docker Pipeline*, *Credentials Binding* and *JUnit* plugins. To set it up, create a *Pipeline* (or *Multibranch Pipeline*) job → *Pipeline script from SCM* → **Script Path: `frontend/Jenkinsfile`**. For the push you need the `docker-push-secret` credential: see [ContainerRegistry.md, section 6](../ContainerRegistry.md#6-pushing-from-jenkins).
+
 ## Docker
 
 ### Step 1: naive [Dockerfile](Dockerfile)

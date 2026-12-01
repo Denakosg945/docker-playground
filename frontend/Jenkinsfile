@@ -1,0 +1,144 @@
+// ---------------------------------------------------------------------------
+// Jenkinsfile — frontend (Vue 3 + Vite, tests with Vitest)
+//
+//   Install -> Test -> Build -> Docker build -> Docker push (ghcr.io)
+//
+// Jenkins job setup (Pipeline or Multibranch Pipeline):
+//   Definition:  Pipeline script from SCM
+//   Script Path: frontend/Jenkinsfile
+//
+// Requirements on the Jenkins agent: Docker + the "Docker Pipeline",
+// "Credentials Binding" and "JUnit" plugins. Node is NOT installed on the
+// agent: the build/test stages run inside the node image.
+//
+// Pushing needs a Jenkins credential of kind "Secret text" with
+// id 'docker-push-secret' holding a GitHub token with write:packages.
+// See ../ContainerRegistry.md, section "Pushing from Jenkins".
+// ---------------------------------------------------------------------------
+pipeline {
+    agent any
+
+    parameters {
+        booleanParam(name: 'PUSH_IMAGE', defaultValue: true,
+                     description: 'Push the image to the container registry (needs the docker-push-secret credential)')
+    }
+
+    options {
+        timestamps()
+        timeout(time: 20, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        // ---- change these for your own fork / GitHub account (lowercase!) ----
+        REGISTRY      = 'ghcr.io'
+        REGISTRY_USER = 'tsadimas'
+        IMAGE         = "${REGISTRY}/${REGISTRY_USER}/tickets-frontend"
+        SOURCE_REPO   = 'https://github.com/tsadimasteaching/docker-playground'
+        // -----------------------------------------------------------------------
+
+        // Jenkins runs the container as its own (non-root) uid without a usable
+        // HOME, so point npm's cache into the workspace.
+        npm_config_cache = "${WORKSPACE}/.npm"
+        CI               = 'true'
+    }
+
+    stages {
+        stage('Build & Test') {
+            agent {
+                docker {
+                    image 'node:24-alpine'
+                    reuseNode true   // same workspace as the rest of the pipeline
+                }
+            }
+            stages {
+                stage('Install') {
+                    steps {
+                        dir('frontend') {
+                            // npm ci: exact versions from package-lock.json, clean node_modules
+                            sh 'npm ci --no-audit --no-fund'
+                        }
+                    }
+                }
+
+                stage('Test') {
+                    steps {
+                        dir('frontend') {
+                            // Vitest's built-in JUnit reporter -> report for Jenkins
+                            sh 'npx vitest run --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml'
+                        }
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true,
+                                  testResults: 'frontend/reports/junit.xml'
+                        }
+                    }
+                }
+
+                stage('Build') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm run build'
+                        }
+                    }
+                    post {
+                        success {
+                            archiveArtifacts artifacts: 'frontend/dist/**', fingerprint: true
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Docker build') {
+            steps {
+                script {
+                    // Unique, traceable tag: <short commit>-<build number>, e.g. 3272ae3-17
+                    def commit = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+                    env.TAG = "${commit}-${env.BUILD_NUMBER}"
+                }
+                dir('frontend') {
+                    // Single quotes: the shell (not Groovy) expands the variables.
+                    // The OCI labels link the package to the GitHub repository.
+                    sh '''
+                        docker build --pull -f Dockerfile.multistage \
+                            --label org.opencontainers.image.source=$SOURCE_REPO \
+                            --label org.opencontainers.image.revision=$(git rev-parse HEAD) \
+                            -t $IMAGE:$TAG \
+                            -t $IMAGE:latest .
+                    '''
+                }
+            }
+        }
+
+        stage('Docker push') {
+            when { expression { params.PUSH_IMAGE } }
+            steps {
+                // The token is visible only inside this block and is masked in the log.
+                withCredentials([string(credentialsId: 'docker-push-secret', variable: 'DOCKER_TOKEN')]) {
+                    sh '''
+                        # Private, throw-away Docker config: the login is not left behind
+                        # in ~/.docker/config.json of the Jenkins user.
+                        export DOCKER_CONFIG=$(mktemp -d)
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        echo "$DOCKER_TOKEN" | docker login $REGISTRY -u $REGISTRY_USER --password-stdin
+                        docker push $IMAGE:$TAG
+                        docker push $IMAGE:latest
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // Keep the agent's disk from filling up with one image per build.
+            sh 'if [ -n "$TAG" ]; then docker rmi "$IMAGE:$TAG" || true; fi'
+        }
+        success { echo "Frontend image: ${env.IMAGE}:${env.TAG}" }
+        failure { echo "Frontend build #${env.BUILD_NUMBER} FAILED" }
+    }
+}

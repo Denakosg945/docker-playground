@@ -27,6 +27,8 @@ The app is a small **ticketing system**:
 | [`compose.secrets.yaml`](compose.secrets.yaml) | Same stack, but the DB password is passed as a Compose **secret** (section 5) |
 | [`compose.distroless.yaml`](compose.distroless.yaml) | Override file: builds the backend from `Dockerfile.distroless` (section 7) |
 | [`.env.example`](.env.example)    | Template for `.env` (DB credentials, ports) used by Compose              |
+| `backend/Jenkinsfile`, `frontend/Jenkinsfile` | Jenkins pipelines for each component: build, test, Docker image, push to ghcr.io. See the *CI with Jenkins* section of each README |
+| [`ContainerRegistry.md`](ContainerRegistry.md) | Pushing the images to GitHub Packages (`ghcr.io`): by hand, from Jenkins, from GitHub Actions (section 6) |
 
 Each component has **two Dockerfiles** so you can compare them:
 
@@ -488,147 +490,15 @@ Good to know:
 
 ## 6. Publishing images to GitHub Container Registry (ghcr.io)
 
-So far the images exist only on your machine. To run them somewhere else (a server, a classmate's laptop, Kubernetes) you **push** them to a registry. GitHub has one built in: **GitHub Container Registry**, at `ghcr.io`.
-
-An image name in a registry has the form:
-
-```
-ghcr.io/<owner>/<image>:<tag>
-        │        │       └─ version, e.g. 1.0, latest, a git SHA
-        │        └─ any name, e.g. tickets-backend
-        └─ your GitHub username or organization, in lowercase
-```
-
-### 6.1 Create a Personal Access Token (PAT)
-
-`docker login` does not accept your GitHub password. You need a token:
-
-1. GitHub → your avatar → **Settings → Developer settings → Personal access tokens → Tokens (classic)**
-   (direct link: <https://github.com/settings/tokens/new?scopes=write:packages>).
-2. **Generate new token (classic)**, give it a name (e.g. `ghcr docker-playground`) and an expiration date.
-3. Select the scopes:
-   - `write:packages` (push images; it also selects `read:packages`)
-   - `delete:packages` only if you want to delete images from the command line
-4. **Generate token** and copy it now. GitHub shows it only once.
-
-> Use a **classic** token. Fine-grained tokens do not support the Container Registry yet.
-
-Treat the token like a password: do not commit it, do not paste it in a Dockerfile or in `compose.yaml`.
-
-### 6.2 Log in
-
-Pass the token on **stdin**, so it does not end up in your shell history or in `ps`:
+So far the images exist only on your machine. To run them somewhere else (a server, a classmate's laptop, Kubernetes) you **push** them to a registry, e.g. GitHub's own at `ghcr.io`:
 
 ```bash
-export GHCR_USER=your-github-username       # lowercase
-export GHCR_TOKEN=ghp_xxxxxxxxxxxxxxxxxxxx  # the token from 6.1 (or: read -s GHCR_TOKEN)
-
-echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
-# Login Succeeded
+cat ~/github-image-repo.txt | docker login ghcr.io -u <github-username> --password-stdin
+docker build -t ghcr.io/<github-username>/tickets-backend:1.0 -f backend/Dockerfile.multistage backend
+docker push  ghcr.io/<github-username>/tickets-backend:1.0
 ```
 
-Docker stores the credentials in `~/.docker/config.json` (or in the OS keychain with Docker Desktop). `docker logout ghcr.io` removes them.
-
-### 6.3 Tag and push
-
-An image can have several names (tags). Add a registry name to the images you built in section 3, then push:
-
-```bash
-docker tag tickets-backend:multistage  ghcr.io/$GHCR_USER/tickets-backend:1.0
-docker tag tickets-frontend:multistage ghcr.io/$GHCR_USER/tickets-frontend:1.0
-
-docker push ghcr.io/$GHCR_USER/tickets-backend:1.0
-docker push ghcr.io/$GHCR_USER/tickets-frontend:1.0
-```
-
-Or build with the final name directly:
-
-```bash
-docker build -f backend/Dockerfile.multistage -t ghcr.io/$GHCR_USER/tickets-backend:1.0 backend
-```
-
-Push a `latest` tag too, if you want `docker pull` without a tag to work:
-
-```bash
-docker tag ghcr.io/$GHCR_USER/tickets-backend:1.0 ghcr.io/$GHCR_USER/tickets-backend:latest
-docker push ghcr.io/$GHCR_USER/tickets-backend:latest
-```
-
-Layers that already exist in the registry are not uploaded again (`Layer already exists`), so the second push is much faster.
-
-> **Apple silicon (M1/M2/...)**: your images are `linux/arm64` and will not run on a typical `amd64` server. Build for both platforms and push in one step:
-> ```bash
-> docker buildx build --platform linux/amd64,linux/arm64 \
->   -f backend/Dockerfile.multistage -t ghcr.io/$GHCR_USER/tickets-backend:1.0 --push backend
-> ```
-
-### 6.4 Visibility and linking to the repository
-
-- New packages are **private**. You see them under your profile → **Packages**. To let anyone pull without logging in: open the package → **Package settings → Change visibility → Public**.
-- To show the package on the repository page, connect it: **Package settings → Manage Actions access / Connect repository**, or add this label to the Dockerfile before building:
-  ```dockerfile
-  LABEL org.opencontainers.image.source=https://github.com/<owner>/docker-playground
-  ```
-
-### 6.5 Pull and run from the registry
-
-On any machine (log in first if the package is private):
-
-```bash
-docker pull ghcr.io/$GHCR_USER/tickets-backend:1.0
-docker run -d --name tickets-backend --network tickets-net -e DB_HOST=tickets-db \
-  -p 8080:8080 ghcr.io/$GHCR_USER/tickets-backend:1.0
-```
-
-In Compose, use `image:` instead of `build:`, and Compose pulls the images instead of building them:
-
-```yaml
-services:
-  backend:
-    image: ghcr.io/<owner>/tickets-backend:1.0
-  frontend:
-    image: ghcr.io/<owner>/tickets-frontend:1.0
-```
-
-> **Private images:** `compose.yaml` has no place for a token. Compose uses the credentials saved by `docker login`, so on every machine that pulls private images, log in first (as in 6.2) and then run `docker compose pull` / `docker compose up`. For a machine that only pulls, a token with just `read:packages` is enough. Never put the token in `compose.yaml` or `.env`.
-
-If a service has **both** `build:` and `image:`, `docker compose build` tags the built image with that name and `docker compose push` pushes it.
-
-### 6.6 Pushing from GitHub Actions (no PAT needed)
-
-In a workflow, use the automatic `GITHUB_TOKEN` instead of a personal token. The job needs `packages: write` permission:
-
-```yaml
-permissions:
-  contents: read
-  packages: write
-
-steps:
-  - uses: actions/checkout@v4
-  - uses: docker/login-action@v3
-    with:
-      registry: ghcr.io
-      username: ${{ github.actor }}
-      password: ${{ secrets.GITHUB_TOKEN }}
-  - uses: docker/build-push-action@v6
-    with:
-      context: backend
-      file: backend/Dockerfile.multistage
-      push: true
-      tags: ghcr.io/${{ github.repository_owner }}/tickets-backend:${{ github.sha }}
-```
-
-If you need a PAT in another CI system, store it as a **secret** of that system, never in the repository.
-
-### Common errors
-
-| Error | Cause |
-|---|---|
-| `denied: denied` / `unauthorized` on login | Wrong username, or you used your password instead of the token, or the token expired |
-| `denied: permission_denied: The token provided does not match expected scopes` | Token without `write:packages` |
-| `invalid reference format: repository name must be lowercase` | Owner or image name contains capitals: use lowercase |
-| `manifest unknown` on pull | The tag does not exist (check the spelling, or push it first) |
-| `exec format error` when the container starts | Image built for another CPU architecture (see the buildx note in 6.3) |
+The full guide is in **[ContainerRegistry.md](ContainerRegistry.md)**. It covers creating the token, tags, visibility, using the images from Compose, pushing from **Jenkins** and GitHub Actions, and pulling from Kubernetes.
 
 ---
 

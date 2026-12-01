@@ -17,3 +17,9 @@ dist/
 
 # Compose secrets (compose.secrets.yaml)
 secrets/
+
+# Test reports (Vitest JUnit, Jenkins)
+reports/
+
+# Kubernetes registry credentials (ContainerRegistry.md, section 8)
+.dockerconfig.json
