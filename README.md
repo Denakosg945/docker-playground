@@ -28,6 +28,7 @@ The app is a small **ticketing system**:
 | [`compose.distroless.yaml`](compose.distroless.yaml) | Override file: builds the backend from `Dockerfile.distroless` (section 7) |
 | [`.env.example`](.env.example)    | Template for `.env` (DB credentials, ports) used by Compose              |
 | `backend/Jenkinsfile`, `frontend/Jenkinsfile` | Jenkins pipelines for each component: build, test, Docker image, push to ghcr.io. See the *CI with Jenkins* section of each README |
+| [`Jenkins.md`](Jenkins.md)        | Installing and setting up Jenkins on a VM, pipeline syntax reference, GitHub webhooks, SSH/Ansible deploys |
 | [`ContainerRegistry.md`](ContainerRegistry.md) | Pushing the images to GitHub Packages (`ghcr.io`): by hand, from Jenkins, from GitHub Actions (section 6) |
 
 Each component has **two Dockerfiles** so you can compare them:
