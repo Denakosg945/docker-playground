@@ -399,7 +399,7 @@ flowchart LR
 **How it works:**
 
 ```mermaid
-flowchart LR
+flowchart TB
     F["secrets/db_password.txt<br/>(your machine, in .gitignore)"]
 
     subgraph C["compose.secrets.yaml"]
