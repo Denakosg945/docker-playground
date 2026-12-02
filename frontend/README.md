@@ -100,6 +100,8 @@ npm run test:watch   # re-run on file changes
 
 Node runs inside the `node:24-alpine` container, so the Jenkins agent needs only **Docker** plus the *Docker Pipeline*, *Credentials Binding* and *JUnit* plugins. To set it up, create a *Pipeline* (or *Multibranch Pipeline*) job → *Pipeline script from SCM* → **Script Path: `frontend/Jenkinsfile`**. For the push you need the `docker-push-secret` credential: see [ContainerRegistry.md, section 6](../ContainerRegistry.md#6-pushing-from-jenkins).
 
+Step-by-step guide for creating the job and running it: [Jenkins.md](Jenkins.md).
+
 ## Docker
 
 ### Step 1: naive [Dockerfile](Dockerfile)
